@@ -177,6 +177,15 @@ const Musik = {
     // NEW — downloads { url, headers, key } to a temp file via main. Resolves
     // { ok, path, fileUrl, error }. Backs search-stream's download-then-play.
     download: (opts) => ipcRenderer.invoke('net:download', opts),
+    // NEW — control a download that was started with a unique `id` in its
+    // opts. cancel() stops it and deletes the partial file (the download call
+    // then resolves { ok:false, cancelled:true }). pause()/resume() hold and
+    // release it. status() resolves { bytes, total, paused } while it runs,
+    // or null once it is finished/unknown. All resolve true/false except status.
+    cancel: (id) => ipcRenderer.invoke('import:cancel', id),
+    pause: (id) => ipcRenderer.invoke('import:pause', id),
+    resume: (id) => ipcRenderer.invoke('import:resume', id),
+    status: (id) => ipcRenderer.invoke('import:status', id),
   },
 
   theme: {

@@ -171,4 +171,137 @@
   window.Musik?.events?.on('remove-css', handleRemoveCss);
   window.Musik?.events?.on('inject-element', handleInjectElement);
   window.Musik?.events?.on('remove-element', handleRemoveElement);
+
+  // ---------------------------------------------------------------------
+  // Sandboxed mod pages (Phase 1). A mod page is mounted in an iframe with
+  // sandbox="allow-scripts" and NO allow-same-origin, so it has no access to
+  // the app DOM, localStorage, cookies or window.Musik. It can only ask for
+  // the calls below, and each call is checked here before it runs:
+  //   - net.fetch / net.download: the URL host must be in the mod's declared
+  //     hosts (passed in by the mod's index.js from its manifest).
+  //   - store.get / store.set: a small key-value store scoped to this mod.
+  //   - events.push: only the 'mod-play-stream' event, for playback handoff.
+  //   - mod.<name>: methods the mod's own index.js hands to mount() as opts.api.
+  //     Only names that api actually defines are callable; mods that pass no
+  //     api get none of this.
+  // Anything else is refused. Messages are accepted only from the iframe.
+  // ---------------------------------------------------------------------
+  const PAGE_CALLS = new Set(['net.fetch', 'net.download', 'store.get', 'store.set', 'events.push']);
+  const PLAY_EVENT = 'mod-play-stream';
+  const MAX_DOWNLOAD_BYTES = 1024 * 1024 * 1024; // 1 GB cap per page-started download
+
+  // A page may only choose WHAT to download. Where it is saved, size limits and
+  // file type are set here, so a page can never pick a save folder (saveDir).
+  function cleanDownloadOpts(o) {
+    const headers = {};
+    if (o && o.headers && typeof o.headers === 'object') {
+      for (const [k, v] of Object.entries(o.headers)) if (typeof v === 'string') headers[k] = v;
+    }
+    return {
+      url: String((o && o.url) || ''),
+      headers,
+      key: o && typeof o.key === 'string' ? o.key : 'track',
+      kind: 'audio',
+      maxBytes: MAX_DOWNLOAD_BYTES,
+    };
+  }
+
+  function hostOf(u) {
+    try { return new URL(String(u)).hostname; } catch (_) { return ''; }
+  }
+
+  function themeVars() {
+    const cs = getComputedStyle(document.documentElement);
+    const pick = (name, fallback) => (cs.getPropertyValue(name) || '').trim() || fallback;
+    return {
+      accent: pick('--color-accent', '#8ab4ff'),
+      accentRgb: pick('--color-accent-rgb', '138, 180, 255'),
+      text: pick('--color-text', '#f2f2f5'),
+      textDim: pick('--color-text-dim', 'rgba(255,255,255,.5)'),
+    };
+  }
+
+  // opts: { modName, hosts: [string], pageSrc | pageHtml, api?: { name: fn } }
+  function mountModPage(container, opts) {
+    const modName = String(opts.modName || '');
+    const allowedHosts = new Set((opts.hosts || []).map(String));
+    const api = opts.api && typeof opts.api === 'object' ? opts.api : null;
+    const storeKey = (k) => 'musik-mod:' + modName + ':' + String(k);
+
+    container.innerHTML = '';
+    const frame = document.createElement('iframe');
+    frame.setAttribute('sandbox', 'allow-scripts');
+    frame.className = 'mod-page-frame';
+    frame.style.cssText = 'width:100%;height:100%;border:0;display:block;';
+    if (opts.pageSrc) frame.src = opts.pageSrc;
+    else frame.srcdoc = opts.pageHtml || '';
+    container.appendChild(frame);
+
+    function reply(id, ok, valueOrError) {
+      if (!frame.contentWindow) return;
+      frame.contentWindow.postMessage(
+        ok ? { type: 'musik-result', id, ok: true, value: valueOrError }
+           : { type: 'musik-result', id, ok: false, error: String(valueOrError) },
+        '*'
+      );
+    }
+
+    async function run(method, args) {
+      if (method === 'net.fetch' || method === 'net.download') {
+        const url = args && args[0] && args[0].url;
+        if (!allowedHosts.has(hostOf(url))) throw new Error('Host not allowed for this mod: ' + hostOf(url));
+        return method === 'net.fetch'
+          ? window.Musik.net.fetch(args[0])
+          : window.Musik.net.download(cleanDownloadOpts(args[0]));
+      }
+      if (method === 'store.get') {
+        const raw = localStorage.getItem(storeKey(args[0]));
+        return raw == null ? null : JSON.parse(raw);
+      }
+      if (method === 'store.set') {
+        localStorage.setItem(storeKey(args[0]), JSON.stringify(args[1]));
+        return true;
+      }
+      if (method === 'events.push') {
+        if (!args || args[0] !== PLAY_EVENT) throw new Error('Event not allowed: ' + (args && args[0]));
+        return window.Musik.events.push(args[0], args[1]);
+      }
+      if (method.startsWith('mod.')) {
+        const name = method.slice(4);
+        if (!api || !Object.prototype.hasOwnProperty.call(api, name) || typeof api[name] !== 'function')
+          throw new Error('Call not allowed: ' + method);
+        return api[name](...args);
+      }
+      throw new Error('Call not allowed: ' + method);
+    }
+
+    function onMessage(e) {
+      if (e.source !== frame.contentWindow) return; // only our own iframe
+      const msg = e.data;
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'musik-ready') {
+        frame.contentWindow.postMessage({ type: 'musik-theme', vars: themeVars() }, '*');
+        return;
+      }
+      if (msg.type !== 'musik-call') return;
+      const isModCall = typeof msg.method === 'string' && /^mod\.[A-Za-z_]\w*$/.test(msg.method);
+      if (!PAGE_CALLS.has(msg.method) && !isModCall) return reply(msg.id, false, 'Call not allowed: ' + msg.method);
+      run(msg.method, Array.isArray(msg.args) ? msg.args : [])
+        .then((v) => reply(msg.id, true, v))
+        .catch((err) => reply(msg.id, false, (err && err.message) || err));
+    }
+
+    window.addEventListener('message', onMessage);
+    // Detach when the iframe leaves the page (the view router replaces #main).
+    const watcher = new MutationObserver(() => {
+      if (!container.contains(frame)) {
+        window.removeEventListener('message', onMessage);
+        watcher.disconnect();
+      }
+    });
+    watcher.observe(container, { childList: true });
+    return frame;
+  }
+
+  window.MusikModPage = { mount: mountModPage };
 })();

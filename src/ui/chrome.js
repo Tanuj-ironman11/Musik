@@ -113,6 +113,13 @@
 
     iframe.contentWindow.Musik = window.Musik;
     iframe.contentWindow.Aurelius = window.Aurelius;
+    // Share the sidebar registry and the mod-page mounter with mods. Without
+    // these, a mod's index.js registers into its own hidden frame and the
+    // sidebar entry never reaches the main window. Same objects, not copies.
+    window.MusikViews = window.MusikViews || {};
+    iframe.contentWindow.MusikNav = window.MusikNav;
+    iframe.contentWindow.MusikViews = window.MusikViews;
+    iframe.contentWindow.MusikModPage = window.MusikModPage;
 
     // src= instead of textContent: the CSP's script-src has no
     // 'unsafe-inline', so an inline script gets silently blocked. file:

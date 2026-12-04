@@ -1,13 +1,5 @@
 // src/core/audio-engine.js
-//
-// Main-process side of the audio engine. The actual Web Audio graph
-// (MediaElementAudioSourceNode -> AnalyserNode -> destination) lives in the
-// renderer, since Web Audio API isn't available in the main process. This
-// module tracks minimal playback state so IPC calls have something to read,
-// and is the seam the renderer reports state back through.
-//
-// Kept intentionally bare for bare-boot sanity check — fill in as the
-// renderer-side player-ui.js / audio graph comes online.
+// Main-process playback state only; the Web Audio graph lives in the renderer (player-ui.js).
 
 let state = {
   isPlaying: false,

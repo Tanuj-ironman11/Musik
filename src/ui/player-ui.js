@@ -1,37 +1,26 @@
 // src/ui/player-ui.js
-// Renderer-side playback for the MAIN window only. Web Audio graph lives
-// here per the brief: MediaElementAudioSourceNode -> AnalyserNode -> destination.
+// Main-window playback; owns the Web Audio graph (source -> EQ -> analyser -> destination).
 
 (function () {
-  // 10-band graphic EQ, ISO-standard center frequencies. Nodes are always
-  // wired into the graph (source -> eqNodes[0..9] -> analyser -> dest) —
-  // "off" just means every band forced to 0dB gain at render time, not
-  // node removal, so toggling/tier-switching never touches live graph
-  // topology mid-playback. eq.js owns the actual gain/freq/Q values and
-  // re-applies them to fresh nodes on every 'audiograph-rebuilt' (a new
-  // AudioContext + node set is created per track, see createAudioGraph).
+  // 10-band EQ, ISO centers. Bands stay wired; "off" = 0dB. eq.js reapplies values on 'audiograph-rebuilt'.
   const EQ_FREQUENCIES = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 
   let audioCtx = null;
   let sourceNode = null;
   let analyserNode = null;
   let eqNodes = [];
-  let audioEl = null; // swappable — MediaElementAudioSourceNode is one-per-element for life
+  let audioEl = null; // swappable: one source node per element, ever
   let currentTrack = null;
-  let currentVolume = 1.0; // user's actual volume setting, survives graph rebuilds
-  let duckMultiplier = 1.0; // from game-duck 'duckupdate', applied on top of currentVolume
+  let currentVolume = 1.0; // user volume, survives rebuilds
+  let duckMultiplier = 1.0; // from 'duckupdate', applied on top of currentVolume
 
   let trackStartTimestamp = 0;
   let hasScrobbled = false;
 
-  // NEW — object URL for a fallback-decoded (ALAC/AAC) track. Revoked on the
-  // next graph rebuild so decoded WAV data doesn't pile up in memory across
-  // tracks. See createAudioGraph() and the 'error' handler below.
+  // Blob URL of the fallback-decoded (ALAC/AAC) track; revoked on rebuild.
   let decodedBlobUrl = null;
 
-  // Continuous loudness metering (rolling short-term BS.1770 estimate) feeds
-  // game-duck's auto-boost. Separate analyser chain, never connected to
-  // destination, so it can't affect audible output.
+  // Loudness meter for game-duck; separate chain, never reaches destination.
   let loudnessFilterHigh = null;
   let loudnessFilterRLB = null;
   let loudnessAnalyser = null;
@@ -71,9 +60,7 @@
   }
 
   function createAudioGraph(nativeSampleRate) {
-    // Must pause + detach old element BEFORE closing the AudioContext, or it
-    // can keep decoding unrouted in the background — this was the source of
-    // the volume desync bug (stale elements each holding their own gain).
+    // Detach the old element before closing the context, or it keeps decoding unrouted (volume desync).
     if (audioEl) {
       try {
         audioEl.pause();
@@ -84,7 +71,7 @@
     if (audioCtx) {
       try { audioCtx.close(); } catch (_) {}
     }
-    // NEW — drop any fallback-decoded WAV data from the previous track.
+    // drop the previous fallback WAV
     if (decodedBlobUrl) {
       URL.revokeObjectURL(decodedBlobUrl);
       decodedBlobUrl = null;
@@ -95,29 +82,8 @@
     audioEl.crossOrigin = 'anonymous';
     audioEl.volume = Math.max(0, Math.min(1, currentVolume * duckMultiplier)); // new elements default to 1.0
 
-    // NO-RESAMPLING FIX: without an explicit sampleRate, AudioContext always
-    // uses the output device's default rate (e.g. 48000Hz), and Web Audio
-    // silently resamples every decoded file to match it before the graph
-    // ever sees the signal — a 44.1kHz or 96kHz file gets quietly converted
-    // every single time, which is exactly what the "never resample
-    // internally" rule is supposed to rule out. Requesting the file's own
-    // rate here removes that step: source rate == context rate == no
-    // resample needed for this stage.
-    //
-    // Requires `nativeSampleRate` (the track's real sample rate) to actually
-    // be passed in — see loadTrack() below. That value has to come from
-    // wherever tags get read (music-metadata reports it as
-    // `format.sampleRate`); if the track object handed to this file doesn't
-    // carry a `sampleRate` field yet, that's a library.js/tag-reader change
-    // still needed elsewhere, not something fixable from this file alone.
-    //
-    // CEILING WORTH KNOWING: this removes the avoidable resample inside
-    // Musik's own Web Audio graph. It does NOT guarantee bit-perfect output
-    // at the hardware level — Windows' shared-mode WASAPI (the only mode
-    // Chromium/Electron exposes) still mixes everything at its own fixed
-    // engine rate downstream, same as it does for every other app. True
-    // exclusive-mode passthrough isn't reachable from here; that'd need a
-    // native audio backend, not a JS change.
+    // Match the context rate to the file so Web Audio doesn't resample (needs track.sampleRate from tags).
+    // Not bit-perfect: the device or OS mixer can still resample downstream.
     const contextOptions = {};
     if (typeof nativeSampleRate === 'number' && Number.isFinite(nativeSampleRate) && nativeSampleRate > 0) {
       contextOptions.sampleRate = nativeSampleRate;
@@ -125,8 +91,7 @@
     try {
       audioCtx = new (window.AudioContext || window.webkitAudioContext)(contextOptions);
     } catch (err) {
-      // Requested rate rejected (rare, but some rates outside the browser's
-      // supported range can throw) — fall back rather than break playback.
+      // rate rejected: fall back to the default
       console.warn('[Musik] AudioContext rejected sampleRate', nativeSampleRate, '— falling back to default:', err.message);
       audioCtx = new (window.AudioContext || window.webkitAudioContext)();
     }
@@ -145,14 +110,11 @@
     }
     sourceNode = audioCtx.createMediaElementSource(audioEl);
     analyserNode = audioCtx.createAnalyser();
-    // Lower smoothing so the sidebar's tiny EQ bars read snappy; per-bar
-    // visual smoothing happens in app.js instead.
+    // low smoothing; app.js smooths per bar
     analyserNode.smoothingTimeConstant = 0.35;
     analyserNode.fftSize = 512;
 
-    // EQ chain: 10 peaking filters in series, source -> eq -> analyser.
-    // Fresh nodes every graph rebuild (see comment above) — eq.js reapplies
-    // its persisted gain/freq/Q onto these via 'audiograph-rebuilt' below.
+    // EQ chain: 10 peaking filters in series, fresh nodes per rebuild.
     eqNodes = EQ_FREQUENCIES.map((freq) => {
       const filter = audioCtx.createBiquadFilter();
       filter.type = 'peaking';
@@ -163,11 +125,7 @@
     });
     analyserNode.connect(audioCtx.destination);
 
-    // Loudness tap — independent branch, never reaches destination.
-    // highshelf + highpass approximate BS.1770's K-weighting pre-filter.
-    // Tapped POST-EQ (off eqOutput, not sourceNode) so game-duck measures
-    // what's actually audible — a bass-boosted track really is louder,
-    // duck math should see that rather than the pre-EQ signal.
+    // Loudness tap: K-weighting approx, post-EQ, never reaches destination.
     loudnessFilterHigh = audioCtx.createBiquadFilter();
     loudnessFilterHigh.type = 'highshelf';
     loudnessFilterHigh.frequency.value = 1500;
@@ -185,12 +143,10 @@
 
     routeAudioGraph();
 
-    // eq.js listens for this to reapply saved band values to the fresh nodes.
+    // eq.js reapplies saved bands on this
     window.Musik?.events?.push('audiograph-rebuilt', { eqNodes });
 
-    // NEW — one retry per track: set true right before the retry fires below,
-    // so a genuinely bad/missing file still surfaces a real error instead of
-    // looping.
+    // one fallback retry per track, so a bad file errors instead of looping
     let fallbackAttempted = false;
 
     audioEl.addEventListener('play', () => window.Musik.events.push('play', currentTrack));
@@ -222,11 +178,7 @@
         track: currentTrack,
       });
 
-      // NEW — MEDIA_ERR_SRC_NOT_SUPPORTED (4) is what fires for a codec
-      // Chromium has no decoder for at all (ALAC, some AAC/M4A variants) —
-      // as opposed to a missing/corrupt file. One retry only, and only from
-      // the original file:// path (not an already-decoded blob: URL), so a
-      // genuinely bad file can't loop forever.
+      // Code 4 = no decoder (ALAC, some AAC/M4A): retry once via decoded WAV, from the original file: path only.
       const isUnsupportedCodec = err?.code === 4;
       const isOriginalFile = typeof audioEl.src === 'string' && audioEl.src.startsWith('file:');
       if (isUnsupportedCodec && !fallbackAttempted && isOriginalFile && currentTrack?.filePath) {
@@ -254,9 +206,7 @@
       window.Musik.events.push('pause', currentTrack);
       if (window.MusikPlayerUI) window.MusikPlayerUI.next();
     });
-    // audioEl.volume is EFFECTIVE volume (currentVolume * duckMultiplier).
-    // `volume` here stays the honest user-set value; `effectiveVolume`
-    // carries the ducked number for meters/debug.
+    // volume = user value; effectiveVolume = after duck, for meters/debug
     audioEl.addEventListener('volumechange', () => {
       window.Musik.events.push('volumechange', {
         volume: currentVolume,
@@ -303,24 +253,16 @@
 
   async function loadTrack(track) {
     // track: { filePath, title, artist, album, duration, artData, sampleRate }
-    // Remote tracks carry streamUrl (http/https) instead of filePath.
-    // sampleRate is used by createAudioGraph() to avoid forced resampling —
-    // see the comment there. If tag reading doesn't populate it yet, this
-    // silently falls back to the old (resampling) behavior rather than
-    // breaking playback.
+    // Remote tracks carry streamUrl instead of filePath; missing sampleRate falls back to the default rate.
     createAudioGraph(track.sampleRate);
     currentTrack = track;
     window.Musik?.gameDuck?.setTrackLoudness?.(null); // clear old track's boost immediately
 
-    // NEW — remote stream (e.g. search-stream mod): track.streamUrl is used
-    // as-is, http(s) only so a mod can't aim the element at file:/ or other
-    // schemes. Everything else keeps the original path below untouched.
-    // NOTE: audioEl.crossOrigin = 'anonymous', so the stream host must send
-    // CORS headers or the element errors out immediately.
+    // Remote: http(s) streamUrl only, so a mod can't point at file: or other schemes.
+    // crossOrigin is 'anonymous', so the stream host must send CORS headers.
     const isRemote = typeof track.streamUrl === 'string' && /^https?:\/\//i.test(track.streamUrl);
 
-    // file: URL, no transcoding. encodeURI leaves # unescaped (valid URI char)
-    // so it's replaced separately — # is common in real filenames.
+    // file: URL, no transcoding; # escaped separately (encodeURI skips it)
     audioEl.src = isRemote
       ? track.streamUrl
       : 'file:///' + encodeURI(track.filePath.replace(/\\/g, '/')).replace(/#/g, '%23');
@@ -337,15 +279,7 @@
     try {
       await audioEl.play();
     } catch (err) {
-      // For an unsupported codec (ALAC, some AAC/M4A), this rejects almost
-      // immediately with NotSupportedError — the 'error' listener above
-      // already catches that case, runs the fallback decode, and retries
-      // play() on the decoded blob (with its own try/catch). Without this
-      // guard, THIS rejection — not the fallback's — escapes up through
-      // loadTrack() as an unhandled promise rejection at the call site
-      // (e.g. home.js's track-click handler), even when the fallback goes
-      // on to succeed a moment later. Only swallow the case we already
-      // have a recovery path for; anything else should still surface.
+      // NotSupportedError is handled by the 'error' fallback; surface anything else.
       if (err?.name !== 'NotSupportedError') {
         console.error('[Musik] audioEl.play() failed:', err.message);
       }
@@ -360,19 +294,12 @@
       const tags = await window.Musik.library.readTags(p);
       if (tags) {
         tracks.push(tags);
-        // NEW — readTags() only parses metadata, it doesn't persist to the
-        // library (only addFiles()/scanFolder() do). Without this, a file
-        // added here plays immediately but never appears in the library
-        // and is gone on next launch. Not awaited, same as the scrobble
-        // call above — shouldn't delay playback starting.
+        // readTags() doesn't persist; add to the library so it survives relaunch (not awaited).
         window.Musik.library.addFiles([p]);
         continue;
       }
 
-      // scanFolder() only returns NEWLY discovered tracks, so pull the
-      // folder's full current list from the library instead of trusting
-      // its return value alone (otherwise a previously-scanned folder
-      // reports 0 tracks here).
+      // scanFolder() returns only new tracks; read the full folder list from the library.
       await window.Musik.library.scanFolder(p);
       const allTracks = await window.Musik.library.getTracks();
       const normalizedFolder = p.replace(/\\/g, '/').replace(/\/+$/, '') + '/';
@@ -415,11 +342,7 @@
   function setVolume(value) {
     currentVolume = Math.max(0, Math.min(1, value));
     applyEffectiveVolume();
-    // Mirrors the honest user-set volume (not duck-multiplied) into main's
-    // AudioEngine state via the already-wired player:set-volume channel.
-    // Previously never called — AudioEngine.state.volume sat permanently
-    // stale at its 1.0 default. Fire-and-forget: nothing should block the
-    // slider on an IPC round trip.
+    // Mirror the user value (not ducked) to main's AudioEngine state; fire-and-forget.
     window.Musik?.player?.setVolume?.(currentVolume);
   }
 
@@ -433,17 +356,13 @@
     if (prevTrack) await loadTrack(prevTrack);
   }
 
-  // ASSUMPTION: window.Musik.queue.jumpTo(index) returns the track it
-  // jumped to, same contract as .next()/.previous() above. If jumpTo
-  // currently only moves the pointer and returns nothing/a boolean,
-  // this needs a matching change wherever queue.jumpTo is implemented.
+  // Assumes queue.jumpTo(index) returns the track, like next()/previous().
   async function jumpTo(index) {
     const track = await window.Musik.queue.jumpTo(index);
     if (track) await loadTrack(track);
   }
 
-  // Game-reactive ducking — main process pushes the multiplier, applied on
-  // top of currentVolume, never replacing it.
+  // Duck multiplier pushed from main, applied on top of currentVolume.
   window.Musik?.events?.on('duckupdate', ({ multiplier }) => {
     duckMultiplier = multiplier;
     applyEffectiveVolume();
@@ -459,8 +378,7 @@
     }
   });
 
-  // Miniplayer has no audio graph of its own — commands relay here via main.js
-  // and get executed against the real audioEl. This is the only place they run.
+  // Miniplayer commands relay here via main.js; this is the only place they run.
   window.Musik?.events?.on('miniplayer-command', ({ action, args }) => {
     switch (action) {
       case 'togglePlayPause': togglePlayPause(); break;
@@ -474,7 +392,7 @@
     }
   });
 
-  // "M" toggles miniplayer — guarded against firing while typing anywhere.
+  // "M" toggles miniplayer, ignored while typing.
   function isTypingTarget(el) {
     if (!el) return false;
     const tag = el.tagName;
@@ -511,9 +429,7 @@
     }
   });
 
-  // Answers a newly-opened miniplayer's request for current state (trackupdate
-  // etc. only fire on the NEXT change, so without this it shows nothing until
-  // the next track). push() reaches other windows, not just local listeners.
+  // A new miniplayer asks for current state; push() reaches other windows.
   window.Musik?.events?.on('request-state-sync', () => {
     if (!currentTrack) return;
     window.Musik.events.push('trackupdate', currentTrack);
@@ -529,10 +445,7 @@
     });
   });
 
-  // NEW — remote-stream handoff from mods (search-stream). MusikPlayerUI isn't
-  // reachable from a sandboxed mod, so the bus is the bridge. Payload is a
-  // track-shaped object with streamUrl and NO filePath — anything downstream
-  // that assumes filePath (stats.recordPlay, etc.) needs to tolerate that.
+  // Mods hand off remote streams here (sandboxed mods can't reach MusikPlayerUI). No filePath: downstream must tolerate that.
   window.Musik?.events?.on('mod-play-stream', (track) => {
     if (!track || typeof track.streamUrl !== 'string') return;
     loadTrack(track);

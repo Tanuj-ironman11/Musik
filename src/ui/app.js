@@ -138,6 +138,22 @@
     },
   ];
 
+  // Mod registry (additive, Phase 1). A mod can add ONE sidebar entry with a
+  // plain slug id and a label. The icon is fixed here on purpose: mod-supplied
+  // markup never reaches innerHTML. Duplicate or invalid ids are refused, and
+  // built-in entries are never changed.
+  const MOD_NAV_ICON = `<svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>`;
+  window.MusikNav = {
+    register(item) {
+      if (!item || typeof item.id !== 'string' || !/^[a-z0-9-]{1,32}$/.test(item.id)) return false;
+      if (NAV_ITEMS.some((i) => i.id === item.id)) return false;
+      const label = String(item.label || item.id).slice(0, 40);
+      NAV_ITEMS.push({ id: item.id, label, href: '#/' + item.id, title: label, svg: MOD_NAV_ICON }); // navLinkHTML escapes label/title
+      if (document.getElementById('nav-links')) renderNavLinks();
+      return true;
+    },
+  };
+
   // Every item is reorderable, Settings included. Defaults come from NAV_ITEMS
   // until the user drags or hides something.
   const NAV_ORDER_KEY = 'musikNavOrder';

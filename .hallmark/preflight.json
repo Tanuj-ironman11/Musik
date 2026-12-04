@@ -1,0 +1,18 @@
+{
+  "mode": "audit",
+  "target": "mods/search-stream",
+  "scope": "app screen mounted in Musik's sandboxed mod iframe",
+  "genre": "atmospheric (inferred from music and dark palette)",
+  "purpose": "Search songs or supported track links, choose a source and quality, and hand a completed download to Musik playback.",
+  "material": {
+    "real": [
+      "Search & Stream mod name and behavior from manifest.json and page.html",
+      "Existing dark palette, blue accent, track rows, service choices, quality options, settings, status messages, and download tray"
+    ],
+    "pictures": "No rendered screenshot available; album artwork is loaded from search results when present.",
+    "absent": ["No screenshots or recordings supplied", "No external brand guide supplied"]
+  },
+  "preserved": ["Existing UI, copy, state, handlers, and mod-to-player behavior"],
+  "introduced": [],
+  "render": "Not run: Hallmark reports puppeteer-core is unavailable; visual findings remain unverified."
+}
